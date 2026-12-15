@@ -21,8 +21,10 @@ def closed_loop_score(episode: dict) -> float:
     near_m = int(episode.get("near_misses", 0))
     hard_b = int(episode.get("hard_brakes", 0))
     penalty = (0.7 ** stop_v) * (0.8 ** near_m) * (0.9 ** hard_b)
-    raw = prog * penalty
-    return float(max(0.0, raw - 0.25)) if bool(episode.get("collided", False)) else float(raw)
+    if bool(episode.get("collided", False)):
+        # B2: va chạm là nhân hệ số 0, không phải trừ điểm tuyến tính.
+        return 0.0
+    return float(prog * penalty)
 
 
 def open_loop_ade(pred_trajs: np.ndarray, gt_trajs: np.ndarray) -> float:
@@ -31,7 +33,17 @@ def open_loop_ade(pred_trajs: np.ndarray, gt_trajs: np.ndarray) -> float:
     Với quỹ đạo dọc 1 chiều (N, H), khoảng cách L2 tại mỗi mốc h chính là `|pred[i, h] - gt[i, h]|`
     (nếu đầu vào 2 chiều (N, H, 2) thì là chuẩn Euclid dọc trục cuối). Hàm hỗ trợ cả (N, H) và (N, H, D).
     """
-    raise NotImplementedError("TODO CP2: open_loop_ade")
+    pred = np.asarray(pred_trajs, dtype=float)
+    gt = np.asarray(gt_trajs, dtype=float)
+    if pred.shape != gt.shape:
+        raise ValueError(f"Kích thước khác nhau: {pred.shape} vs {gt.shape}")
+    if pred.size == 0:
+        return 0.0
+    if pred.ndim >= 3:
+        err = np.linalg.norm(pred - gt, axis=-1)
+    else:
+        err = np.abs(pred - gt)
+    return float(np.mean(err))
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:
@@ -65,4 +77,30 @@ def rank_reversal_summary(
         - "spearman_goodness_corr" : tương quan hạng Spearman trong [-1, 1] giữa độ tốt vòng hở (hạng 1 tốt nhất)
                                      và độ tốt vòng kín (hạng 1 tốt nhất). Giá trị âm hoặc gần 0 cho thấy hai bảng lệch nhau!
     """
-    raise NotImplementedError("TODO CP2: rank_reversal_summary")
+    names = sorted(set(open_loop_l2) & set(closed_loop_scores))
+    if not names:
+        raise ValueError("Không có planner chung giữa hai bảng")
+    ol = np.array([float(open_loop_l2[n]) for n in names])
+    cl = np.array([float(closed_loop_scores[n]) for n in names])
+
+    # Thứ tự ổn định: theo giá trị, hoà thì theo tên (names đã sắp xếp chữ cái)
+    ol_rank_list = [names[i] for i in np.argsort(ol, kind="mergesort")]
+    cl_rank_list = [names[i] for i in np.argsort(-cl, kind="mergesort")]
+
+    # Hạng "độ tốt": 1 = tốt nhất ở cả hai bảng
+    ol_good = _average_ranks(ol)    # L2 nhỏ -> hạng nhỏ
+    cl_good = _average_ranks(-cl)   # score lớn -> hạng nhỏ
+    if len(names) < 2 or np.std(ol_good) == 0 or np.std(cl_good) == 0:
+        rho = 0.0
+    else:
+        rho = float(np.corrcoef(ol_good, cl_good)[0, 1])
+    rho = float(np.clip(rho, -1.0, 1.0))
+
+    return {
+        "open_loop_ranking": ol_rank_list,
+        "closed_loop_ranking": cl_rank_list,
+        "open_loop_winner": ol_rank_list[0],
+        "closed_loop_winner": cl_rank_list[0],
+        "winner_reversed": bool(ol_rank_list[0] != cl_rank_list[0]),
+        "spearman_goodness_corr": rho,
+    }
